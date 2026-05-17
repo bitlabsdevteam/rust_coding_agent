@@ -5,6 +5,7 @@ target/
 # Local runtime state
 .agent/runs/
 .agent/store/
+.agent/workspaces/
 
 # Demo outputs created by live runs
 examples/demo/
