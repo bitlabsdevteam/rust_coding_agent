@@ -1,0 +1,10 @@
+.DS_Store
+.env
+target/
+
+# Local runtime state
+.agent/runs/
+.agent/store/
+
+# Demo outputs created by live runs
+examples/demo/

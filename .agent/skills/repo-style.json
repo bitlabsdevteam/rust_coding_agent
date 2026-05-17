@@ -1,0 +1,7 @@
+{
+  "name": "repo-style",
+  "description": "Local coding style",
+  "content": "Prefer small patches and verifier notes.",
+  "command": null,
+  "path": null
+}

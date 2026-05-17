@@ -1,0 +1,7 @@
+{
+  "name": "local-files",
+  "description": "Filesystem MCP placeholder",
+  "content": null,
+  "command": "npx @modelcontextprotocol/server-filesystem .",
+  "path": null
+}

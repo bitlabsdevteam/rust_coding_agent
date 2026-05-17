@@ -1,0 +1,7 @@
+{
+  "name": "safe-cargo",
+  "description": "Allow cargo test prefix",
+  "content": null,
+  "command": "cargo test",
+  "path": null
+}
