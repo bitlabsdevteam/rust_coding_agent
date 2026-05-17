@@ -4,12 +4,13 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow};
 
 use crate::cli::{
-    ApproveArgs, Cli, Commands, RegistryCommand, RejectArgs, RepairArgs, ReviewArgs, RunGroupArgs,
+    ApproveArgs, Cli, Commands, CompactArgs, RegistryCommand, RejectArgs, RepairArgs, ReviewArgs,
+    RunGroupArgs, RunsArgs,
 };
-use crate::config::AgentConfig;
+use crate::config::{AgentConfig, ExecutionStrategy};
 use crate::domain::{PromptContext, SessionMode};
-use crate::executor::run_agent_session;
-use crate::extensibility::{RegistryEntry, list_group, load_snapshot, save_entry};
+use crate::executor::{run_agent_session, run_plan_session};
+use crate::extensibility::{RegistryEntry, RuntimeMetadata, list_group, load_snapshot, save_entry};
 use crate::memory::MemoryManager;
 use crate::progress::ConsoleProgress;
 use crate::provider::openai::OpenAiProvider;
@@ -23,18 +24,28 @@ pub fn run_cli(cli: Cli) -> Result<()> {
     let workspace_root = std::env::current_dir().context("failed to resolve current directory")?;
     let config = AgentConfig::load_or_create(&workspace_root)?;
     config.ensure_layout(&workspace_root)?;
-    let store = RunStore::new(config.store_path(&workspace_root))?;
-    let memory = MemoryManager::new(config.memory_root(&workspace_root));
+    let store = RunStore::new_with_redaction(
+        config.store_path(&workspace_root),
+        config.secret_redaction_mode.clone(),
+    )?;
+    let memory = MemoryManager::new_with_redaction(
+        config.memory_root(&workspace_root),
+        config.secret_redaction_mode.clone(),
+    );
     let snapshot = load_snapshot(&workspace_root)?;
     let tools = ToolRegistry::new(&workspace_root, config.clone());
-    let queue = ReviewQueue::new(store.clone(), WorkspaceManager::new(&workspace_root));
+    let queue = ReviewQueue::with_cleanup(
+        store.clone(),
+        WorkspaceManager::new(&workspace_root),
+        config.workspace_cleanup_on_exit,
+    );
     let supervisor = SupervisorRuntime::new(
         &workspace_root,
         config.clone(),
         store.clone(),
         memory.clone(),
     );
-    let mut progress = ConsoleProgress::new();
+    let mut progress = ConsoleProgress::new(config.log_format.clone());
 
     match cli.command {
         Commands::Tool { command } => {
@@ -46,17 +57,8 @@ pub fn run_cli(cli: Cli) -> Result<()> {
         Commands::Mcp { command } => {
             handle_registry_command(&workspace_root, "mcp", command)?;
         }
-        Commands::Runs => {
-            for group in store.list_run_groups()? {
-                println!(
-                    "{}  status={} workers={} pending_reviews={} task={}",
-                    group.group_run_id,
-                    group.status,
-                    group.worker_count,
-                    group.pending_review_count,
-                    group.task
-                );
-            }
+        Commands::Runs(args) => {
+            handle_runs(args, &store)?;
         }
         Commands::Status(args) => {
             handle_status(args, &store)?;
@@ -74,23 +76,40 @@ pub fn run_cli(cli: Cli) -> Result<()> {
             let provider = required_provider(&config)?;
             handle_repair(args, &supervisor, &provider, &mut progress)?;
         }
+        Commands::Compact(args) => {
+            handle_compact(args, &memory)?;
+        }
         Commands::Plan(args) => {
             let provider = required_provider(&config)?;
             let prompt_context =
                 build_prompt_context(&workspace_root, &config, &snapshot, &tools, false)?;
-            let (group_run_id, plan, graph) =
-                supervisor.plan_only(&args.task, &provider, &prompt_context, &mut progress)?;
-            println!("run_group_id: {group_run_id}");
+            let (task, resume_run_id) = resolve_task_request("plan", args.task, args.resume)?;
+            let (run_id, plan) = run_plan_session(
+                task.as_str(),
+                resume_run_id.as_deref(),
+                &provider,
+                &prompt_context,
+                &store,
+                &memory,
+                &config,
+                &mut progress,
+            )?;
+            println!("run_id: {run_id}");
             println!("{}", serde_json::to_string_pretty(&plan)?);
-            println!("\nworker_tasks: {}", graph.tasks.len());
         }
         Commands::Chat(args) => {
+            if args.resume.is_none() && args.task.as_deref() == Some("/compact") {
+                handle_compact(CompactArgs { max_chars: 8000 }, &memory)?;
+                return Ok(());
+            }
             let provider = required_provider(&config)?;
             let prompt_context =
                 build_prompt_context(&workspace_root, &config, &snapshot, &tools, false)?;
+            let (task, resume_run_id) = resolve_task_request("chat", args.task, args.resume)?;
             let (summary, _) = run_agent_session(
                 SessionMode::Chat,
-                &args.task,
+                task.as_str(),
+                resume_run_id.as_deref(),
                 &provider,
                 &prompt_context,
                 &store,
@@ -102,32 +121,67 @@ pub fn run_cli(cli: Cli) -> Result<()> {
             println!("{}", summary.summary);
         }
         Commands::Exec(args) => {
+            if args.resume.is_some() && args.multi_worker {
+                return Err(anyhow!(
+                    "exec --multi-worker does not support --resume; resume only applies to single-run exec sessions"
+                ));
+            }
+            let use_multi_worker =
+                args.multi_worker || config.execution_strategy == ExecutionStrategy::MultiWorker;
+            if use_multi_worker {
+                if !config.enable_multi_worker_review {
+                    return Err(anyhow!(
+                        "multi-worker review is disabled; set enable_multi_worker_review=true before using exec --multi-worker or execution_strategy=multi_worker"
+                    ));
+                }
+            }
             let provider = required_provider(&config)?;
             let prompt_context =
                 build_prompt_context(&workspace_root, &config, &snapshot, &tools, true)?;
-            let output =
-                supervisor.execute(&args.task, &provider, &prompt_context, &mut progress)?;
-            println!("run_group_id: {}", output.group.group_run_id);
-            println!("{}", output.group.summary);
-            println!(
-                "\nreview_items:\n{}",
-                output
-                    .workers
-                    .iter()
-                    .map(|worker| format!(
-                        "- {} worker={} verification_passed={} changed_files={}",
-                        worker.review_item.review_item_id,
-                        worker.review_item.worker_id,
-                        worker.review_item.verification_passed,
-                        if worker.review_item.changed_files.is_empty() {
-                            "(none)".to_string()
-                        } else {
-                            worker.review_item.changed_files.join(", ")
-                        }
-                    ))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            );
+            let (task, resume_run_id) = resolve_task_request("exec", args.task, args.resume)?;
+            if use_multi_worker {
+                let output =
+                    supervisor.execute(task.as_str(), &provider, &prompt_context, &mut progress)?;
+                println!("run_group_id: {}", output.group.group_run_id);
+                println!("{}", output.group.summary);
+                println!(
+                    "\nreview_items:\n{}",
+                    output
+                        .workers
+                        .iter()
+                        .map(|worker| format!(
+                            "- {} worker={} verification_passed={} changed_files={}",
+                            worker.review_item.review_item_id,
+                            worker.review_item.worker_id,
+                            worker.review_item.verification_passed,
+                            if worker.review_item.changed_files.is_empty() {
+                                "(none)".to_string()
+                            } else {
+                                worker.review_item.changed_files.join(", ")
+                            }
+                        ))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                );
+            } else {
+                let (summary, verification) = run_agent_session(
+                    SessionMode::Execute,
+                    task.as_str(),
+                    resume_run_id.as_deref(),
+                    &provider,
+                    &prompt_context,
+                    &store,
+                    &memory,
+                    &config,
+                    &tools,
+                    &mut progress,
+                )?;
+                println!("run_id: {}", summary.run_id);
+                println!("{}", summary.summary);
+                if let Some(report) = verification {
+                    println!("verification_passed: {}", report.passed);
+                }
+            }
         }
     }
 
@@ -141,7 +195,13 @@ pub fn build_prompt_context(
     tools: &ToolRegistry,
     allow_mutation: bool,
 ) -> Result<PromptContext> {
-    let agent_instructions = read_optional_file(workspace_root.join("AGENT.md"))?;
+    let agent_instructions = merge_agent_instructions_with_compact_context(
+        merge_optional_sections(
+            read_optional_file(workspace_root.join("AGENT.md"))?,
+            snapshot.skill_prompt_context(),
+        ),
+        &config.memory_root(workspace_root),
+    )?;
     Ok(PromptContext {
         repo_snapshot: repo_snapshot(workspace_root)?,
         agent_instructions,
@@ -151,31 +211,73 @@ pub fn build_prompt_context(
     })
 }
 
+fn merge_agent_instructions_with_compact_context(
+    agent_instructions: Option<String>,
+    memory_root: &Path,
+) -> Result<Option<String>> {
+    let memory = MemoryManager::new(memory_root);
+    let compact = memory.read_compact_context(8_000)?;
+    Ok(match (agent_instructions, compact) {
+        (None, None) => None,
+        (Some(agent), None) => Some(agent),
+        (None, Some(compact)) => Some(format!("Compacted run memory:\n\n{compact}")),
+        (Some(agent), Some(compact)) => {
+            Some(format!("{agent}\n\n## Compacted Run Memory\n\n{compact}"))
+        }
+    })
+}
+
 pub fn repo_snapshot(workspace_root: &Path) -> Result<String> {
     let mut entries = Vec::new();
-    for entry in walkdir::WalkDir::new(workspace_root)
-        .max_depth(3)
-        .into_iter()
+    let config = AgentConfig::load_or_create(workspace_root)?;
+    for entry in ignore::WalkBuilder::new(workspace_root)
+        .max_depth(Some(3))
+        .hidden(false)
+        .git_ignore(true)
+        .git_exclude(true)
+        .parents(true)
+        .filter_entry(|entry| !is_excluded_snapshot_path(entry.path()))
+        .build()
         .filter_map(Result::ok)
     {
-        if entry.file_type().is_file() {
+        if entry
+            .file_type()
+            .is_some_and(|file_type| file_type.is_file())
+        {
+            if entry
+                .metadata()
+                .map(|metadata| metadata.len() > config.max_file_bytes)
+                .unwrap_or(false)
+            {
+                continue;
+            }
             let relative = entry
                 .path()
                 .strip_prefix(workspace_root)
                 .unwrap_or(entry.path())
                 .display()
                 .to_string();
-            if relative.starts_with("target/") || relative.starts_with(".agent/workspaces/") {
-                continue;
-            }
             entries.push(relative);
         }
     }
     entries.sort();
-    if entries.len() > 250 {
-        entries.truncate(250);
+    if entries.len() > config.max_repo_snapshot_entries {
+        entries.truncate(config.max_repo_snapshot_entries);
     }
     Ok(entries.join("\n"))
+}
+
+fn is_excluded_snapshot_path(path: &Path) -> bool {
+    let components = path
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().to_string())
+        .collect::<Vec<_>>();
+    components
+        .iter()
+        .any(|part| part == ".git" || part == "target")
+        || components
+            .windows(2)
+            .any(|window| window[0] == ".agent" && window[1] == "workspaces")
 }
 
 fn read_optional_file(path: PathBuf) -> Result<Option<String>> {
@@ -188,12 +290,84 @@ fn read_optional_file(path: PathBuf) -> Result<Option<String>> {
     }
 }
 
+fn merge_optional_sections(left: Option<String>, right: Option<String>) -> Option<String> {
+    match (left, right) {
+        (None, None) => None,
+        (Some(left), None) => Some(left),
+        (None, Some(right)) => Some(right),
+        (Some(left), Some(right)) => Some(format!("{left}\n\n{right}")),
+    }
+}
+
 fn try_provider(config: &AgentConfig) -> Result<OpenAiProvider> {
-    OpenAiProvider::from_env(config.model.clone(), config.reasoning_effort.clone())
+    OpenAiProvider::from_config(config)
 }
 
 fn required_provider(config: &AgentConfig) -> Result<OpenAiProvider> {
     try_provider(config)
+}
+
+fn resolve_task_request(
+    command: &str,
+    task: Option<String>,
+    resume_run_id: Option<String>,
+) -> Result<(String, Option<String>)> {
+    if task.is_none() && resume_run_id.is_none() {
+        return Err(anyhow!(
+            "{command} requires a task, or use --resume <run_id> to continue an existing run"
+        ));
+    }
+    if let Some(task) = task {
+        if task.trim().is_empty() {
+            return Err(anyhow!("{command} task cannot be empty"));
+        }
+        return Ok((task, resume_run_id));
+    }
+    Ok((String::new(), resume_run_id))
+}
+
+fn handle_runs(args: RunsArgs, store: &RunStore) -> Result<()> {
+    if let Some(run_id) = args.show {
+        let inspection = store
+            .get_run_inspection(&run_id)?
+            .ok_or_else(|| anyhow!("run `{run_id}` not found"))?;
+        println!(
+            "run_id: {}\nmode: {}\nstatus: {}\nstarted_at: {}\nfinished_at: {}\ntranscript_entries: {}\ntool_turns: {}\ntranscript_complete: {}\nresumable: {}\nsummary_saved: {}\nverification_passed: {}\ntask: {}",
+            inspection.run.run_id,
+            inspection.run.mode,
+            inspection.run.status,
+            inspection.run.started_at,
+            inspection
+                .run
+                .finished_at
+                .clone()
+                .unwrap_or_else(|| "(none)".to_string()),
+            inspection.transcript_entries,
+            inspection.tool_turns,
+            inspection.transcript_complete,
+            inspection.resumable,
+            inspection.run.summary.is_some(),
+            inspection
+                .run
+                .verification_passed
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "(none)".to_string()),
+            inspection.run.task
+        );
+        return Ok(());
+    }
+
+    for group in store.list_run_groups()? {
+        println!(
+            "{}  status={} workers={} pending_reviews={} task={}",
+            group.group_run_id,
+            group.status,
+            group.worker_count,
+            group.pending_review_count,
+            group.task
+        );
+    }
+    Ok(())
 }
 
 fn handle_status(args: RunGroupArgs, store: &RunStore) -> Result<()> {
@@ -295,6 +469,15 @@ fn handle_repair(
     Ok(())
 }
 
+fn handle_compact(args: CompactArgs, memory: &MemoryManager) -> Result<()> {
+    let result = memory.compact_context(args.max_chars)?;
+    println!("compact_path: {}", result.path.display());
+    println!("source_runs: {}", result.source_runs);
+    println!("original_chars: {}", result.original_chars);
+    println!("compacted_chars: {}", result.compacted_chars);
+    Ok(())
+}
+
 fn handle_registry_command(
     workspace_root: &Path,
     group: &str,
@@ -308,6 +491,12 @@ fn handle_registry_command(
                 content: args.content,
                 command: args.command,
                 path: args.path,
+                runtime: RuntimeMetadata {
+                    enabled: !args.disabled,
+                    args_schema: args.args_schema,
+                    healthcheck_command: args.healthcheck_command,
+                    timeout_seconds: args.timeout_seconds,
+                },
             };
             let saved = save_entry(workspace_root, group, &entry)?;
             println!("saved {} entry at {}", group, saved.display());

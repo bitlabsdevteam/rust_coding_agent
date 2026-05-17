@@ -1,11 +1,15 @@
 use std::env;
+use std::thread::sleep;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use reqwest::StatusCode;
 use reqwest::blocking::Client;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use crate::config::AgentConfig;
 use crate::domain::{
     AssistantDecision, ExecutionPlan, PromptContext, SessionMode, TranscriptEntry,
 };
@@ -78,16 +82,39 @@ pub struct OpenAiProvider {
     model: String,
     reasoning_effort: String,
     client: Client,
+    max_retries: usize,
 }
 
 impl OpenAiProvider {
     pub fn from_env(model: String, reasoning_effort: String) -> Result<Self> {
         let api_key = env::var("OPENAI_API_KEY").map_err(|_| AgentError::MissingApiKey)?;
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60))
+            .build()
+            .context("failed to build OpenAI HTTP client")?;
         Ok(Self {
             api_key,
             model,
             reasoning_effort,
-            client: Client::new(),
+            client,
+            max_retries: 3,
+        })
+    }
+
+    pub fn from_config(config: &AgentConfig) -> Result<Self> {
+        let api_key = env::var("OPENAI_API_KEY").map_err(|_| AgentError::MissingApiKey)?;
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(config.http_connect_timeout_seconds))
+            .timeout(Duration::from_secs(config.http_timeout_seconds))
+            .build()
+            .context("failed to build OpenAI HTTP client")?;
+        Ok(Self {
+            api_key,
+            model: config.model.clone(),
+            reasoning_effort: config.reasoning_effort.clone(),
+            client,
+            max_retries: config.http_max_retries,
         })
     }
 
@@ -129,28 +156,78 @@ impl OpenAiProvider {
     }
 
     fn send_request(&self, payload: Value) -> Result<Value> {
-        let response = self
-            .client
-            .post("https://api.openai.com/v1/responses")
-            .bearer_auth(&self.api_key)
-            .header("Content-Type", "application/json")
-            .json(&payload)
-            .send()
-            .context("failed to call OpenAI Responses API")?;
+        let mut last_error: Option<anyhow::Error> = None;
+        for attempt in 0..=self.max_retries {
+            let response = self
+                .client
+                .post("https://api.openai.com/v1/responses")
+                .bearer_auth(&self.api_key)
+                .header("Content-Type", "application/json")
+                .json(&payload)
+                .send();
 
-        let status = response.status();
-        let body: Value = response
-            .json()
-            .context("failed to decode OpenAI response body as JSON")?;
+            let response = match response {
+                Ok(response) => response,
+                Err(error) => {
+                    if attempt < self.max_retries {
+                        last_error = Some(anyhow!("transient_provider_transport: {error}"));
+                        backoff(attempt);
+                        continue;
+                    }
+                    return Err(anyhow!("transient_provider_transport: {error}"));
+                }
+            };
 
-        if !status.is_success() {
-            return Err(anyhow!("OpenAI API error {}: {}", status, body));
+            let status = response.status();
+            let body_text = response
+                .text()
+                .context("failed to read OpenAI response body")?;
+
+            if !status.is_success() {
+                let body: Value = serde_json::from_str(&body_text)
+                    .unwrap_or_else(|_| json!({ "raw": body_text }));
+                let classified = classify_http_status(status);
+                let error = anyhow!("{classified}: OpenAI API error {}: {}", status, body);
+                if is_retryable_status(status) && attempt < self.max_retries {
+                    last_error = Some(error);
+                    backoff(attempt);
+                    continue;
+                }
+                return Err(error);
+            }
+            let body: Value = serde_json::from_str(&body_text)
+                .with_context(|| "failed to decode OpenAI response body as JSON")?;
+            if body.get("error").is_some() && !body["error"].is_null() {
+                return Err(anyhow!(
+                    "model_refusal_or_provider_error: OpenAI API returned error: {}",
+                    body["error"]
+                ));
+            }
+            return Ok(body);
         }
-        if body.get("error").is_some() && !body["error"].is_null() {
-            return Err(anyhow!("OpenAI API returned error: {}", body["error"]));
-        }
-        Ok(body)
+        Err(last_error.unwrap_or_else(|| anyhow!("transient_provider_transport: request failed")))
     }
+}
+
+fn is_retryable_status(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+fn classify_http_status(status: StatusCode) -> &'static str {
+    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        "auth_or_config_error"
+    } else if status.is_client_error() {
+        "auth_or_input_error"
+    } else if is_retryable_status(status) {
+        "transient_api_outage"
+    } else {
+        "provider_error"
+    }
+}
+
+fn backoff(attempt: usize) {
+    let delay_ms = (250u64).saturating_mul(1u64 << attempt.min(4));
+    sleep(Duration::from_millis(delay_ms.min(4_000)));
 }
 
 impl ProviderAdapter for OpenAiProvider {

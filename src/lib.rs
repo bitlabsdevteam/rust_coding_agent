@@ -11,6 +11,7 @@ pub mod patch;
 pub mod planner;
 pub mod progress;
 pub mod provider;
+pub mod redaction;
 pub mod review;
 pub mod review_queue;
 pub mod runtime;

@@ -16,6 +16,59 @@ pub enum SessionMode {
     Execute,
 }
 
+impl fmt::Display for SessionMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let value = match self {
+            Self::Plan => "plan",
+            Self::Chat => "chat",
+            Self::Execute => "exec",
+        };
+        write!(f, "{value}")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Running,
+    Paused,
+    Completed,
+    Failed,
+    FailedResumeIncomplete,
+    Aborted,
+}
+
+impl RunStatus {
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Completed | Self::Aborted)
+    }
+
+    pub fn is_resumable(&self, summary_present: bool, transcript_complete: bool) -> bool {
+        if !transcript_complete {
+            return false;
+        }
+        match self {
+            Self::Running | Self::Paused => true,
+            Self::Failed | Self::FailedResumeIncomplete => !summary_present,
+            Self::Completed | Self::Aborted => false,
+        }
+    }
+}
+
+impl fmt::Display for RunStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let value = match self {
+            Self::Running => "running",
+            Self::Paused => "paused",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::FailedResumeIncomplete => "failed_resume_incomplete",
+            Self::Aborted => "aborted",
+        };
+        write!(f, "{value}")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutionPlan {
     pub summary: String,
@@ -46,6 +99,10 @@ pub struct PromptContext {
 pub struct TranscriptEntry {
     pub role: String,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +132,7 @@ pub struct ToolCallRecord {
     pub arguments_json: String,
     pub approved: bool,
     pub output: String,
+    pub command_outcome: Option<CommandOutcome>,
     pub created_at: String,
 }
 
@@ -83,6 +141,8 @@ pub struct PatchArtifact {
     pub path: String,
     pub summary: String,
     pub diff: String,
+    pub pre_hash: Option<String>,
+    pub post_hash: Option<String>,
     pub created_at: String,
 }
 
@@ -123,9 +183,51 @@ pub struct RunSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredRun {
+    pub run_id: String,
+    pub mode: SessionMode,
+    pub task: String,
+    pub model: String,
+    pub status: RunStatus,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    pub summary: Option<String>,
+    pub changed_files: Vec<String>,
+    pub verification_passed: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunInspection {
+    pub run: StoredRun,
+    pub transcript_entries: usize,
+    pub tool_turns: usize,
+    pub transcript_complete: bool,
+    pub resumable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandOutcome {
     pub approved: bool,
-    pub output: String,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub combined_output: String,
+    pub approval: Option<CommandApprovalResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandApprovalResult {
+    pub original_command: String,
+    pub parsed_segments: Vec<CommandSegmentDecision>,
+    pub final_decision: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandSegmentDecision {
+    pub segment: String,
+    pub approved: bool,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,6 +235,8 @@ pub struct ToolOutcome {
     pub display: String,
     pub changed_files: Vec<String>,
     pub patch: Option<PatchArtifact>,
+    pub command_outcome: Option<CommandOutcome>,
+    pub extension_invocation: Option<ExtensionInvocationRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -290,8 +394,32 @@ pub struct ReviewItem {
     pub artifact: WorkerArtifact,
     pub reviewer_comment: Option<String>,
     pub merge_decision: MergeDecision,
+    pub worker_base_revision: Option<String>,
+    pub integration_revision_at_review: Option<String>,
+    pub stale_conflict_status: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderFailureRecord {
+    pub run_id: String,
+    pub phase: String,
+    pub classification: String,
+    pub message: String,
+    pub retry_count: usize,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtensionInvocationRecord {
+    pub extension_type: String,
+    pub name: String,
+    pub command: String,
+    pub approved: bool,
+    pub success: bool,
+    pub output: String,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

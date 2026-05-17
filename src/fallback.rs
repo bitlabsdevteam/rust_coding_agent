@@ -71,6 +71,7 @@ pub fn fallback_next_decision(
     context: &PromptContext,
     transcript: &[TranscriptEntry],
     allow_mutation: bool,
+    degraded_mutation_mode: bool,
     cause: &Error,
 ) -> AssistantDecision {
     for path in preferred_inspection_paths(task, context) {
@@ -104,7 +105,7 @@ pub fn fallback_next_decision(
     }
 
     let target_path = determine_target_path(task, context);
-    if allow_mutation && !transcript_has_tool(transcript, "apply_patch") {
+    if allow_mutation && degraded_mutation_mode && !transcript_has_tool(transcript, "apply_patch") {
         return AssistantDecision {
             rationale: format!(
                 "Remote provider unavailable ({}), and the fallback now has enough context to make the narrow requested edit locally.",
@@ -121,9 +122,14 @@ pub fn fallback_next_decision(
         };
     }
 
-    let summary = if allow_mutation {
+    let summary = if allow_mutation && degraded_mutation_mode {
         format!(
             "Added {} with a documented Rust synchronization example that uses a `for` loop, `Arc<Mutex<_>>`, worker threads, and joins.",
+            target_path
+        )
+    } else if allow_mutation {
+        format!(
+            "Remote provider became unavailable before a mutating decision could be completed. The agent stopped in read-only recovery mode and did not change files. Suggested target path based on local inspection: {}.",
             target_path
         )
     } else if matches!(mode, SessionMode::Plan) {
@@ -139,13 +145,17 @@ pub fn fallback_next_decision(
         ),
         action: DecisionAction::Final {
             summary,
-            changed_files: if allow_mutation {
+            changed_files: if allow_mutation && degraded_mutation_mode {
                 vec![target_path]
             } else {
                 Vec::new()
             },
-            next_steps: if allow_mutation {
+            next_steps: if allow_mutation && degraded_mutation_mode {
                 vec!["Review the generated file and verifier output.".to_string()]
+            } else if allow_mutation {
+                vec![
+                    "Restore provider access or set degraded_mutation_mode=true if you intentionally want local fallback edits during provider outages.".to_string(),
+                ]
             } else {
                 vec![
                     "Re-run with provider access for a richer model-authored summary if needed."

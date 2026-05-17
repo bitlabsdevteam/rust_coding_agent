@@ -12,6 +12,7 @@ use crate::memory::MemoryManager;
 use crate::planner::build_plan;
 use crate::progress::ProgressReporter;
 use crate::provider::ProviderAdapter;
+use crate::provider::classify_provider_error;
 use crate::store::RunStore;
 use crate::tools::ToolRegistry;
 use crate::verifier::verify;
@@ -68,6 +69,8 @@ pub fn run_worker_session(
     let mut transcript = vec![TranscriptEntry {
         role: "plan".to_string(),
         content: serde_json::to_string_pretty(&plan)?,
+        kind: Some("plan".to_string()),
+        created_at: Some(Utc::now().to_rfc3339()),
     }];
     let mut changed_files = Vec::new();
     let mut patches = Vec::new();
@@ -108,15 +111,26 @@ pub fn run_worker_session(
             worker_task.allow_mutation,
         ) {
             Ok(decision) => decision,
-            Err(error) => fallback_next_decision(
-                SessionMode::Execute,
-                &worker_task.task,
-                &plan,
-                context,
-                &transcript,
-                worker_task.allow_mutation,
-                &error,
-            ),
+            Err(error) => {
+                store.save_provider_failure(&crate::domain::ProviderFailureRecord {
+                    run_id: worker_run_id.clone(),
+                    phase: "worker_next_decision".to_string(),
+                    classification: classify_provider_error(&error),
+                    message: error.to_string(),
+                    retry_count: 0,
+                    created_at: Utc::now().to_rfc3339(),
+                })?;
+                fallback_next_decision(
+                    SessionMode::Execute,
+                    &worker_task.task,
+                    &plan,
+                    context,
+                    &transcript,
+                    worker_task.allow_mutation,
+                    config.degraded_mutation_mode,
+                    &error,
+                )
+            }
         };
         match decision.action {
             DecisionAction::ToolCall { tool, arguments } => {
@@ -129,11 +143,19 @@ pub fn run_worker_session(
                 let tool_call = ToolCallRecord {
                     tool: tool.clone(),
                     arguments_json: serde_json::to_string_pretty(&arguments)?,
-                    approved: true,
+                    approved: outcome
+                        .command_outcome
+                        .as_ref()
+                        .map(|command| command.approved)
+                        .unwrap_or(true),
                     output: output_text.clone(),
+                    command_outcome: outcome.command_outcome.clone(),
                     created_at: Utc::now().to_rfc3339(),
                 };
                 store.append_tool_call(&worker_run_id, transcript.len(), &tool_call)?;
+                if let Some(extension) = outcome.extension_invocation.as_ref() {
+                    store.save_extension_invocation(&worker_run_id, transcript.len(), extension)?;
+                }
                 memory.append_worker_note(
                     group_run_id,
                     &worker_task.worker_id,
@@ -159,6 +181,8 @@ pub fn run_worker_session(
                         serde_json::to_string(&arguments)?,
                         output_text
                     ),
+                    kind: Some("tool_result".to_string()),
+                    created_at: Some(Utc::now().to_rfc3339()),
                 });
             }
             DecisionAction::Final {
@@ -176,6 +200,8 @@ pub fn run_worker_session(
                 transcript.push(TranscriptEntry {
                     role: "assistant_final".to_string(),
                     content: format!("summary={summary}\nnext_steps={}", next_steps.join(" | ")),
+                    kind: Some("assistant_final".to_string()),
+                    created_at: Some(Utc::now().to_rfc3339()),
                 });
                 progress.verifying();
                 let report = verify(
@@ -215,6 +241,8 @@ pub fn run_worker_session(
                             "Verification failed. Issues:\n{}",
                             report.issues.join("\n")
                         ),
+                        kind: Some("verifier".to_string()),
+                        created_at: Some(Utc::now().to_rfc3339()),
                     });
                     changed_files = merged_changed_files;
                     continue;
@@ -264,6 +292,9 @@ pub fn run_worker_session(
         artifact: artifact.clone(),
         reviewer_comment: None,
         merge_decision: MergeDecision::Pending,
+        worker_base_revision: None,
+        integration_revision_at_review: None,
+        stale_conflict_status: None,
         created_at: Utc::now().to_rfc3339(),
         updated_at: Utc::now().to_rfc3339(),
     };

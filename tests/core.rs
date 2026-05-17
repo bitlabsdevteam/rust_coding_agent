@@ -7,8 +7,9 @@ use agent_cli::config::AgentConfig;
 use agent_cli::config::ApprovalMode;
 use agent_cli::domain::{
     AssistantDecision, DecisionAction, ExecutionPlan, MergeDecision, PlanStep, PromptContext,
-    ReviewItem, ReviewStatus, RunGroupSummary, RunRecord, RunSummary, SessionMode, TranscriptEntry,
-    VerificationReport, WorkerArtifact, WorkerSession, WorkerStatus, WorkerTask,
+    ReviewItem, ReviewStatus, RunGroupSummary, RunRecord, RunStatus, RunSummary, SessionMode,
+    ToolCallRecord, TranscriptEntry, VerificationReport, WorkerArtifact, WorkerSession,
+    WorkerStatus, WorkerTask,
 };
 use agent_cli::executor::{run_agent_session, run_plan_session};
 use agent_cli::memory::MemoryManager;
@@ -45,6 +46,66 @@ fn approval_denies_network_like_commands() {
     };
     let decision = evaluate_command("curl https://example.com", &config).expect("decision");
     assert!(!decision.approved);
+}
+
+#[test]
+fn approval_denies_destructive_commands_without_prompt_approval() {
+    let config = AgentConfig {
+        approval_mode: ApprovalMode::Auto,
+        build_command: None,
+        test_command: None,
+        ..AgentConfig::default()
+    };
+    let decision = evaluate_command("rm -rf target/tmp", &config).expect("decision");
+    assert!(!decision.approved);
+    assert!(decision.reason.contains("explicit approval"));
+}
+
+#[test]
+fn approval_denies_mixed_chained_command_segments() {
+    let config = AgentConfig {
+        approval_mode: ApprovalMode::Deny,
+        ..AgentConfig::default()
+    };
+    let decision =
+        evaluate_command("cargo test && curl https://example.com", &config).expect("decision");
+    assert!(!decision.approved);
+    assert_eq!(decision.structured.parsed_segments.len(), 2);
+    assert!(
+        decision
+            .structured
+            .parsed_segments
+            .iter()
+            .any(|segment| segment.segment.starts_with("curl") && !segment.approved)
+    );
+}
+
+#[test]
+fn approval_denies_mixed_piped_command_segments() {
+    let config = AgentConfig {
+        approval_mode: ApprovalMode::Deny,
+        ..AgentConfig::default()
+    };
+    let decision =
+        evaluate_command("cat Cargo.toml | nc example.com 80", &config).expect("decision");
+    assert!(!decision.approved);
+    assert_eq!(decision.structured.parsed_segments.len(), 2);
+}
+
+#[test]
+fn approval_denies_shell_redirection_and_env_prefixed_commands() {
+    let config = AgentConfig {
+        approval_mode: ApprovalMode::Auto,
+        ..AgentConfig::default()
+    };
+    let redirect = evaluate_command("cargo test > output.log", &config).expect("decision");
+    assert!(!redirect.approved);
+    assert!(redirect.reason.contains("explicit approval"));
+
+    let env_prefixed =
+        evaluate_command("OPENAI_API_KEY=sk-test cargo test", &config).expect("decision");
+    assert!(!env_prefixed.approved);
+    assert!(env_prefixed.reason.contains("explicit approval"));
 }
 
 #[test]
@@ -141,6 +202,121 @@ fn store_persists_and_reads_latest_summary() {
 }
 
 #[test]
+fn store_records_schema_migrations_and_redaction_events() {
+    let temp = tempdir().expect("tempdir");
+    let store = RunStore::new(temp.path().join("runs.sqlite")).expect("store");
+    let run = RunRecord {
+        run_id: "run-redaction".to_string(),
+        mode: SessionMode::Execute,
+        task: "Use OPENAI_API_KEY=sk-secret safely".to_string(),
+        model: "gpt-5.4".to_string(),
+        started_at: "2026-05-17T00:00:00Z".to_string(),
+    };
+    store.start_run(&run).expect("start");
+
+    let db = rusqlite::Connection::open(temp.path().join("runs.sqlite")).expect("db");
+    let migrations: i64 = db
+        .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
+            row.get(0)
+        })
+        .expect("migrations");
+    let redactions: i64 = db
+        .query_row("SELECT COUNT(*) FROM redaction_events", [], |row| {
+            row.get(0)
+        })
+        .expect("redactions");
+
+    assert!(migrations >= 1);
+    assert!(redactions >= 1);
+}
+
+#[test]
+fn store_transcript_round_trips_and_repairs_incomplete_runs() {
+    let temp = tempdir().expect("tempdir");
+    let store = RunStore::new(temp.path().join("runs.sqlite")).expect("store");
+    let run = RunRecord {
+        run_id: "run-transcript".to_string(),
+        mode: SessionMode::Chat,
+        task: "Resume me".to_string(),
+        model: "gpt-5.4".to_string(),
+        started_at: "2026-05-17T00:00:00Z".to_string(),
+    };
+    store.start_run(&run).expect("start");
+    store
+        .append_transcript_entry(
+            &run.run_id,
+            &TranscriptEntry {
+                role: "plan".to_string(),
+                content: "{\"summary\":\"demo\"}".to_string(),
+                kind: Some("plan".to_string()),
+                created_at: Some("2026-05-17T00:00:01Z".to_string()),
+            },
+        )
+        .expect("append plan transcript");
+    store
+        .append_tool_call(
+            &run.run_id,
+            1,
+            &ToolCallRecord {
+                tool: "read_file".to_string(),
+                arguments_json: "{\"path\":\"README.md\"}".to_string(),
+                approved: true,
+                output: "README".to_string(),
+                command_outcome: None,
+                created_at: "2026-05-17T00:00:02Z".to_string(),
+            },
+        )
+        .expect("append tool call");
+    store
+        .update_run_status(&run.run_id, RunStatus::FailedResumeIncomplete, None)
+        .expect("mark incomplete");
+
+    let repaired = store
+        .repair_incomplete_run_transcript(&run.run_id)
+        .expect("repair transcript");
+    assert_eq!(repaired.len(), 2);
+    assert_eq!(repaired[1].role, "tool_result");
+    assert_eq!(repaired[1].kind.as_deref(), Some("synthetic_recovery"));
+    assert!(repaired[1].content.contains("tool=read_file"));
+
+    let inspection = store
+        .get_run_inspection(&run.run_id)
+        .expect("inspection")
+        .expect("stored run");
+    assert!(inspection.transcript_complete);
+    assert!(inspection.resumable);
+}
+
+#[test]
+fn old_runs_without_transcript_are_not_resumable() {
+    let temp = tempdir().expect("tempdir");
+    let store = RunStore::new(temp.path().join("runs.sqlite")).expect("store");
+    let run = RunRecord {
+        run_id: "legacy-run".to_string(),
+        mode: SessionMode::Chat,
+        task: "Legacy".to_string(),
+        model: "gpt-5.4".to_string(),
+        started_at: "2026-05-17T00:00:00Z".to_string(),
+    };
+    store.start_run(&run).expect("start");
+    store
+        .update_run_status(&run.run_id, RunStatus::Paused, None)
+        .expect("pause");
+
+    let inspection = store
+        .get_run_inspection(&run.run_id)
+        .expect("inspection")
+        .expect("stored run");
+    assert!(!inspection.transcript_complete);
+    assert!(!inspection.resumable);
+    assert!(
+        !store
+            .is_resumable(&run.run_id, SessionMode::Chat)
+            .expect("resumable")
+    );
+}
+
+#[test]
 fn memory_manager_writes_plan_and_summary_files() {
     let temp = tempdir().expect("tempdir");
     let memory = MemoryManager::new(temp.path());
@@ -180,6 +356,59 @@ fn memory_manager_writes_plan_and_summary_files() {
     let summary = fs::read_to_string(temp.path().join("run-2/summary.md")).expect("summary");
     assert!(plan.contains("Create a file"));
     assert!(summary.contains("Created demo.txt"));
+}
+
+#[test]
+fn memory_manager_compacts_run_memory_with_redaction_and_bounds() {
+    let temp = tempdir().expect("tempdir");
+    let memory = MemoryManager::new(temp.path());
+    memory
+        .initialize_run("run-compact", "Create a compact context feature")
+        .expect("init");
+    memory
+        .write_plan(
+            "run-compact",
+            &ExecutionPlan {
+                summary: "Add /compact support".to_string(),
+                steps: vec![PlanStep {
+                    id: 1,
+                    title: "Compact".to_string(),
+                    action: "Summarize run memory".to_string(),
+                    expected_result: "compact.md exists".to_string(),
+                }],
+                risks: vec![],
+                assumptions: vec![],
+                success_criteria: vec!["Compact summary is bounded".to_string()],
+            },
+        )
+        .expect("plan");
+    memory
+        .append_note(
+            "run-compact",
+            "Tool run_command",
+            "OPENAI_API_KEY=sk-secret\nlarge raw output that should be compressed into a short finding",
+        )
+        .expect("note");
+    memory
+        .write_summary(
+            "run-compact",
+            "Created compact.md support",
+            &VerificationReport {
+                passed: true,
+                checks: vec![],
+                issues: vec![],
+            },
+        )
+        .expect("summary");
+
+    let result = memory.compact_context(1200).expect("compact");
+    let compact = fs::read_to_string(result.path).expect("compact file");
+    assert!(compact.contains("# Compacted Context"));
+    assert!(compact.contains("Create a compact context feature"));
+    assert!(compact.contains("Add /compact support"));
+    assert!(compact.contains("[redacted sensitive line]"));
+    assert!(!compact.contains("sk-secret"));
+    assert!(compact.len() <= 1200);
 }
 
 #[test]
@@ -283,6 +512,61 @@ fn tool_registry_apply_patch_writes_file_and_patch_artifact() {
 }
 
 #[test]
+fn tool_registry_rejects_path_traversal_outside_workspace() {
+    let temp = tempdir().expect("tempdir");
+    let registry = ToolRegistry::new(temp.path(), AgentConfig::default());
+    let error = registry
+        .execute("read_file", &json!({"path":"../outside.txt"}), false)
+        .expect_err("outside path should fail");
+    assert!(error.to_string().contains("path escapes workspace root"));
+}
+
+#[test]
+fn read_file_rejects_binary_and_oversized_files() {
+    let temp = tempdir().expect("tempdir");
+    fs::write(temp.path().join("binary.bin"), b"abc\0def").expect("binary");
+    fs::write(temp.path().join("large.txt"), "0123456789").expect("large");
+    let registry = ToolRegistry::new(
+        temp.path(),
+        AgentConfig {
+            max_file_bytes: 8,
+            ..AgentConfig::default()
+        },
+    );
+
+    let binary_error = registry
+        .execute("read_file", &json!({"path":"binary.bin"}), false)
+        .expect_err("binary rejected");
+    assert!(binary_error.to_string().contains("binary file"));
+    let large_error = registry
+        .execute("read_file", &json!({"path":"large.txt"}), false)
+        .expect_err("large rejected");
+    assert!(large_error.to_string().contains("oversized file"));
+}
+
+#[test]
+fn search_files_reports_skipped_binary_and_oversized_files() {
+    let temp = tempdir().expect("tempdir");
+    fs::write(temp.path().join("ok.txt"), "needle\n").expect("ok");
+    fs::write(temp.path().join("binary.bin"), b"needle\0").expect("binary");
+    fs::write(temp.path().join("large.txt"), "needle in a long file").expect("large");
+    let registry = ToolRegistry::new(
+        temp.path(),
+        AgentConfig {
+            max_search_file_bytes: 8,
+            ..AgentConfig::default()
+        },
+    );
+
+    let outcome = registry
+        .execute("search_files", &json!({"pattern":"needle"}), false)
+        .expect("search");
+    assert!(outcome.display.contains("ok.txt:1:needle"));
+    assert!(outcome.display.contains("skipped_files:"));
+    assert!(outcome.display.contains("oversized=1"));
+}
+
+#[test]
 #[ignore = "requires PERPLEXITY_API_KEY and network"]
 fn web_search_tool_calls_perplexity_api_when_key_present() {
     dotenvy::from_filename(".env").ok();
@@ -325,10 +609,14 @@ fn verifier_fails_when_summary_omits_changed_file() {
         ..AgentConfig::default()
     };
     let registry = ToolRegistry::new(temp.path(), config.clone());
+    fs::create_dir_all(temp.path().join("src")).expect("src dir");
+    fs::write(temp.path().join("src/demo.rs"), "fn demo() {}\n").expect("demo file");
     let patch = agent_cli::domain::PatchArtifact {
         path: "src/demo.rs".to_string(),
         summary: "Add demo file".to_string(),
         diff: unified_diff("src/demo.rs", "", "fn demo() {}\n"),
+        pre_hash: Some("empty".to_string()),
+        post_hash: Some("demo".to_string()),
         created_at: "2026-05-17T00:00:00Z".to_string(),
     };
 
@@ -352,6 +640,46 @@ fn verifier_fails_when_summary_omits_changed_file() {
 }
 
 #[test]
+fn verifier_fails_when_required_command_is_denied() {
+    let temp = tempdir().expect("tempdir");
+    fs::create_dir_all(temp.path().join("examples/demo")).expect("demo dir");
+    fs::write(temp.path().join("examples/demo/hello.html"), "hello\n").expect("file");
+    let config = AgentConfig {
+        approval_mode: ApprovalMode::Deny,
+        build_command: Some("curl https://example.com".to_string()),
+        test_command: None,
+        ..AgentConfig::default()
+    };
+    let registry = ToolRegistry::new(temp.path(), config.clone());
+    let patch = agent_cli::domain::PatchArtifact {
+        path: "examples/demo/hello.html".to_string(),
+        summary: "Create HTML demo".to_string(),
+        diff: unified_diff("examples/demo/hello.html", "", "hello\n"),
+        pre_hash: Some("empty".to_string()),
+        post_hash: Some("demo".to_string()),
+        created_at: "2026-05-17T00:00:00Z".to_string(),
+    };
+
+    let report = verify(
+        "Create an HTML demo page",
+        "Created examples/demo/hello.html",
+        &[String::from("examples/demo/hello.html")],
+        &[patch],
+        &config,
+        &registry,
+    )
+    .expect("verification");
+
+    assert!(!report.passed);
+    assert!(
+        report
+            .issues
+            .iter()
+            .any(|issue| issue.contains("build command denied by approval policy"))
+    );
+}
+
+#[test]
 fn verifier_passes_for_safe_commands_and_matching_summary() {
     let temp = tempdir().expect("tempdir");
     let config = AgentConfig {
@@ -361,6 +689,12 @@ fn verifier_passes_for_safe_commands_and_matching_summary() {
         ..AgentConfig::default()
     };
     let registry = ToolRegistry::new(temp.path(), config.clone());
+    fs::create_dir_all(temp.path().join("examples/demo")).expect("demo dir");
+    fs::write(
+        temp.path().join("examples/demo/hello.html"),
+        "<!doctype html>\n<title>Hello</title>\n",
+    )
+    .expect("html file");
     let patch = agent_cli::domain::PatchArtifact {
         path: "examples/demo/hello.html".to_string(),
         summary: "Create HTML demo".to_string(),
@@ -369,6 +703,8 @@ fn verifier_passes_for_safe_commands_and_matching_summary() {
             "",
             "<!doctype html>\n<title>Hello</title>\n",
         ),
+        pre_hash: Some("empty".to_string()),
+        post_hash: Some("demo".to_string()),
         created_at: "2026-05-17T00:00:00Z".to_string(),
     };
 
@@ -399,6 +735,7 @@ fn plan_session_reports_progress_messages() {
 
     let (_run_id, plan) = run_plan_session(
         "Create a plan",
+        None,
         &provider,
         &context,
         &store,
@@ -415,6 +752,7 @@ fn plan_session_reports_progress_messages() {
             "session_started:Plan:Create a plan",
             "planning",
             "plan_ready:1",
+            "completed:Fake plan",
         ]
     );
 }
@@ -459,6 +797,7 @@ fn agent_session_reports_thinking_tool_and_verification_progress() {
     let (summary, verification) = run_agent_session(
         SessionMode::Execute,
         "Create examples/demo/hello.html",
+        None,
         &provider,
         &context,
         &store,
@@ -471,6 +810,7 @@ fn agent_session_reports_thinking_tool_and_verification_progress() {
 
     assert_eq!(summary.summary, "Created examples/demo/hello.html");
     assert!(verification.expect("verification").passed);
+    assert!(store.list_run_groups().expect("run groups").is_empty());
     assert!(reporter.events.contains(&"planning".to_string()));
     assert!(reporter.events.contains(&"plan_ready:1".to_string()));
     assert!(reporter.events.contains(&"thinking:1".to_string()));
@@ -489,6 +829,113 @@ fn agent_session_reports_thinking_tool_and_verification_progress() {
             .events
             .contains(&"completed:Created examples/demo/hello.html".to_string())
     );
+}
+
+#[test]
+fn resumed_chat_run_continues_existing_run_id() {
+    let temp = tempdir().expect("tempdir");
+    let config = AgentConfig::default();
+    config.ensure_layout(temp.path()).expect("layout");
+    let store = RunStore::new(config.store_path(temp.path())).expect("store");
+    let memory = MemoryManager::new(config.memory_root(temp.path()));
+    let tools = ToolRegistry::new(temp.path(), config.clone());
+    let context = minimal_context();
+    let run = RunRecord {
+        run_id: "resume-chat".to_string(),
+        mode: SessionMode::Chat,
+        task: "Inspect the repo".to_string(),
+        model: config.model.clone(),
+        started_at: "2026-05-17T00:00:00Z".to_string(),
+    };
+    let plan = ExecutionPlan {
+        summary: "Inspect the repo".to_string(),
+        steps: vec![PlanStep {
+            id: 1,
+            title: "Read README".to_string(),
+            action: "Inspect README.md".to_string(),
+            expected_result: "Understand repo".to_string(),
+        }],
+        risks: vec![],
+        assumptions: vec![],
+        success_criteria: vec!["Repo understood".to_string()],
+    };
+    store.start_run(&run).expect("start");
+    memory
+        .initialize_run(&run.run_id, &run.task)
+        .expect("initialize memory");
+    store.save_plan(&run.run_id, &plan).expect("save plan");
+    store
+        .append_transcript_entry(
+            &run.run_id,
+            &TranscriptEntry {
+                role: "plan".to_string(),
+                content: serde_json::to_string_pretty(&plan).expect("plan json"),
+                kind: Some("plan".to_string()),
+                created_at: Some("2026-05-17T00:00:01Z".to_string()),
+            },
+        )
+        .expect("append plan transcript");
+    store
+        .append_tool_call(
+            &run.run_id,
+            1,
+            &ToolCallRecord {
+                tool: "read_file".to_string(),
+                arguments_json: "{\"path\":\"README.md\"}".to_string(),
+                approved: true,
+                output: "README contents".to_string(),
+                command_outcome: None,
+                created_at: "2026-05-17T00:00:02Z".to_string(),
+            },
+        )
+        .expect("append tool");
+    store
+        .append_transcript_entry(
+            &run.run_id,
+            &TranscriptEntry {
+                role: "tool_result".to_string(),
+                content: "tool=read_file\nrationale=inspect\nargs={\"path\":\"README.md\"}\noutput=README contents".to_string(),
+                kind: Some("tool_result".to_string()),
+                created_at: Some("2026-05-17T00:00:02Z".to_string()),
+            },
+        )
+        .expect("append tool transcript");
+    store
+        .update_run_status(&run.run_id, RunStatus::Paused, None)
+        .expect("pause");
+
+    let provider = FakeProvider::with_decisions(vec![AssistantDecision {
+        rationale: "Enough context is available".to_string(),
+        action: DecisionAction::Final {
+            summary: "Inspected the repo.".to_string(),
+            changed_files: vec![],
+            next_steps: vec!["Continue with implementation if needed.".to_string()],
+        },
+    }]);
+
+    let (summary, verification) = run_agent_session(
+        SessionMode::Chat,
+        "",
+        Some(&run.run_id),
+        &provider,
+        &context,
+        &store,
+        &memory,
+        &config,
+        &tools,
+        &mut RecordingProgress::default(),
+    )
+    .expect("resume run");
+
+    assert_eq!(summary.run_id, run.run_id);
+    assert_eq!(summary.summary, "Inspected the repo.");
+    assert!(verification.is_none());
+    let inspection = store
+        .get_run_inspection(&run.run_id)
+        .expect("inspection")
+        .expect("stored run");
+    assert_eq!(inspection.run.status, RunStatus::Completed);
+    assert_eq!(inspection.transcript_entries, 3);
 }
 
 #[test]
@@ -529,6 +976,70 @@ fn execute_session_falls_back_when_provider_is_unavailable() {
     let (summary, verification) = run_agent_session(
         SessionMode::Execute,
         "Create a rust file with a for loop and sync. I want full detailed comment too",
+        None,
+        &provider,
+        &context,
+        &store,
+        &memory,
+        &config,
+        &tools,
+        &mut reporter,
+    )
+    .expect("fallback execute");
+
+    let example_path = temp.path().join("examples/for_loop_sync.rs");
+    assert!(!example_path.exists());
+    assert!(summary.summary.contains("did not change files"));
+    assert!(!summary.verification_passed);
+    let verification = verification.expect("verification");
+    assert!(
+        verification
+            .issues
+            .iter()
+            .any(|issue| issue.contains("task appeared to require edits"))
+    );
+}
+
+#[test]
+fn execute_session_can_opt_into_degraded_mutation_mode() {
+    let temp = tempdir().expect("tempdir");
+    fs::write(
+        temp.path().join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("write Cargo.toml");
+    fs::write(temp.path().join("README.md"), "# Demo\n").expect("write README");
+    fs::create_dir_all(temp.path().join("examples")).expect("examples dir");
+    fs::write(
+        temp.path().join("examples/for_loop.py"),
+        "for number in range(1, 6):\n    print(number)\n",
+    )
+    .expect("write reference example");
+
+    let config = AgentConfig {
+        approval_mode: ApprovalMode::Auto,
+        build_command: None,
+        test_command: None,
+        degraded_mutation_mode: true,
+        ..AgentConfig::default()
+    };
+    let store = RunStore::new(temp.path().join("runs.sqlite")).expect("store");
+    let memory = MemoryManager::new(temp.path().join("memory"));
+    let tools = ToolRegistry::new(temp.path(), config.clone());
+    let context = PromptContext {
+        repo_snapshot: repo_snapshot(temp.path()).expect("snapshot"),
+        agent_instructions: None,
+        config_summary: config.summary(temp.path()),
+        tool_summary: tools.summary(true),
+        extensions_summary: String::new(),
+    };
+    let provider = FailingProvider;
+    let mut reporter = RecordingProgress::default();
+
+    let (summary, verification) = run_agent_session(
+        SessionMode::Execute,
+        "Create a rust file with a for loop and sync. I want full detailed comment too",
+        None,
         &provider,
         &context,
         &store,
@@ -547,6 +1058,183 @@ fn execute_session_falls_back_when_provider_is_unavailable() {
     assert!(summary.summary.contains("examples/for_loop_sync.rs"));
     assert!(summary.verification_passed);
     assert_eq!(verification.expect("verification").issues.len(), 0);
+}
+
+#[test]
+fn prompt_context_includes_compacted_run_memory() {
+    let temp = tempdir().expect("tempdir");
+    let config = AgentConfig::default();
+    config.ensure_layout(temp.path()).expect("layout");
+    let memory = MemoryManager::new(config.memory_root(temp.path()));
+    memory
+        .initialize_run("run-1", "Remember this")
+        .expect("init");
+    memory
+        .append_note("run-1", "Finding", "Important compacted fact")
+        .expect("note");
+    memory.compact_context(2000).expect("compact");
+    let snapshot = agent_cli::extensibility::load_snapshot(temp.path()).expect("snapshot");
+    let tools = ToolRegistry::new(temp.path(), config.clone());
+
+    let context =
+        agent_cli::runtime::build_prompt_context(temp.path(), &config, &snapshot, &tools, false)
+            .expect("context");
+
+    let instructions = context.agent_instructions.expect("instructions");
+    assert!(instructions.contains("Compacted"));
+    assert!(instructions.contains("Important compacted fact"));
+}
+
+#[test]
+fn prompt_context_includes_enabled_skill_content() {
+    let temp = tempdir().expect("tempdir");
+    let config = AgentConfig::default();
+    config.ensure_layout(temp.path()).expect("layout");
+    agent_cli::extensibility::save_entry(
+        temp.path(),
+        "skills",
+        &agent_cli::extensibility::RegistryEntry {
+            name: "repo-style".to_string(),
+            description: "Style guidance".to_string(),
+            content: Some("Prefer narrow patches.".to_string()),
+            command: None,
+            path: None,
+            runtime: agent_cli::extensibility::RuntimeMetadata::default(),
+        },
+    )
+    .expect("save skill");
+    let snapshot = agent_cli::extensibility::load_snapshot(temp.path()).expect("snapshot");
+    let tools = ToolRegistry::new(temp.path(), config.clone());
+    let context =
+        agent_cli::runtime::build_prompt_context(temp.path(), &config, &snapshot, &tools, false)
+            .expect("context");
+
+    let instructions = context.agent_instructions.expect("instructions");
+    assert!(instructions.contains("Loaded Skills"));
+    assert!(instructions.contains("Prefer narrow patches."));
+}
+
+#[test]
+fn runtime_registered_tool_can_be_invoked_and_audited() {
+    let temp = tempdir().expect("tempdir");
+    agent_cli::extensibility::save_entry(
+        temp.path(),
+        "tools",
+        &agent_cli::extensibility::RegistryEntry {
+            name: "echo-json".to_string(),
+            description: "Echo extension input".to_string(),
+            content: None,
+            command: Some(
+                "python3 -c \"import os; print(os.environ['AGENT_EXTENSION_INPUT'])\"".to_string(),
+            ),
+            path: None,
+            runtime: agent_cli::extensibility::RuntimeMetadata {
+                enabled: true,
+                args_schema: Some(json!({"required":["message"]})),
+                healthcheck_command: None,
+                timeout_seconds: None,
+            },
+        },
+    )
+    .expect("save tool");
+    let config = AgentConfig {
+        approval_mode: ApprovalMode::Auto,
+        ..AgentConfig::default()
+    };
+    let store = RunStore::new(temp.path().join("runs.sqlite")).expect("store");
+    let memory = MemoryManager::new(temp.path().join("memory"));
+    let tools = ToolRegistry::new(temp.path(), config.clone());
+    let provider = FakeProvider::with_decisions(vec![
+        AssistantDecision {
+            rationale: "Use extension".to_string(),
+            action: DecisionAction::ToolCall {
+                tool: "tool::echo-json".to_string(),
+                arguments: json!({"message":"hello"}),
+            },
+        },
+        AssistantDecision {
+            rationale: "Complete".to_string(),
+            action: DecisionAction::Final {
+                summary: "No files changed; extension call completed".to_string(),
+                changed_files: vec![],
+                next_steps: vec![],
+            },
+        },
+        AssistantDecision {
+            rationale: "Complete after verification feedback".to_string(),
+            action: DecisionAction::Final {
+                summary: "No files changed; extension call completed".to_string(),
+                changed_files: vec![],
+                next_steps: vec![],
+            },
+        },
+    ]);
+    let context = PromptContext {
+        repo_snapshot: repo_snapshot(temp.path()).expect("snapshot"),
+        agent_instructions: None,
+        config_summary: config.summary(temp.path()),
+        tool_summary: tools.summary(true),
+        extensions_summary: agent_cli::extensibility::load_snapshot(temp.path())
+            .expect("snapshot")
+            .summary(),
+    };
+
+    let (summary, _) = run_agent_session(
+        SessionMode::Execute,
+        "Call the extension tool",
+        None,
+        &provider,
+        &context,
+        &store,
+        &memory,
+        &config,
+        &tools,
+        &mut RecordingProgress::default(),
+    )
+    .expect("run session");
+
+    assert!(summary.summary.contains("extension"));
+    let db = rusqlite::Connection::open(temp.path().join("runs.sqlite")).expect("db");
+    let count: i64 = db
+        .query_row("SELECT COUNT(*) FROM extension_invocations", [], |row| {
+            row.get(0)
+        })
+        .expect("count");
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn runtime_registered_mcp_healthcheck_failure_is_clear() {
+    let temp = tempdir().expect("tempdir");
+    agent_cli::extensibility::save_entry(
+        temp.path(),
+        "mcp",
+        &agent_cli::extensibility::RegistryEntry {
+            name: "broken-mcp".to_string(),
+            description: "Broken MCP".to_string(),
+            content: None,
+            command: Some("python3 -c \"print('mcp run')\"".to_string()),
+            path: None,
+            runtime: agent_cli::extensibility::RuntimeMetadata {
+                enabled: true,
+                args_schema: None,
+                healthcheck_command: Some("python3 -c \"import sys; sys.exit(2)\"".to_string()),
+                timeout_seconds: None,
+            },
+        },
+    )
+    .expect("save mcp");
+    let registry = ToolRegistry::new(
+        temp.path(),
+        AgentConfig {
+            approval_mode: ApprovalMode::Auto,
+            ..AgentConfig::default()
+        },
+    );
+    let error = registry
+        .execute("mcp::broken-mcp", &json!({}), true)
+        .expect_err("healthcheck should fail");
+    assert!(error.to_string().contains("health check failed"));
 }
 
 struct FakeProvider {
@@ -760,6 +1448,9 @@ fn store_tracks_grouped_runs_workers_and_review_items() {
         },
         reviewer_comment: None,
         merge_decision: MergeDecision::Pending,
+        worker_base_revision: None,
+        integration_revision_at_review: None,
+        stale_conflict_status: None,
         created_at: "2026-05-17T00:01:00Z".to_string(),
         updated_at: "2026-05-17T00:01:00Z".to_string(),
     };
@@ -859,7 +1550,7 @@ fn review_queue_approve_merges_into_integration_workspace() {
     let store = RunStore::new(config.store_path(temp.path())).expect("store");
     let memory = MemoryManager::new(config.memory_root(temp.path()));
     let supervisor = SupervisorRuntime::new(temp.path(), config.clone(), store.clone(), memory);
-    let queue = ReviewQueue::new(store.clone(), WorkspaceManager::new(temp.path()));
+    let queue = ReviewQueue::with_cleanup(store.clone(), WorkspaceManager::new(temp.path()), false);
     let provider = FakeProvider::with_decisions(vec![
         AssistantDecision {
             rationale: "Need to create the file".to_string(),
@@ -915,4 +1606,64 @@ fn review_queue_approve_merges_into_integration_workspace() {
         .expect("group")
         .expect("group exists");
     assert_eq!(group.pending_review_count, 0);
+}
+
+#[test]
+fn review_queue_cleans_up_workspace_after_last_decision_when_enabled() {
+    let temp = tempdir().expect("tempdir");
+    let config = AgentConfig {
+        approval_mode: ApprovalMode::Auto,
+        build_command: Some("pwd".to_string()),
+        test_command: Some("pwd".to_string()),
+        ..AgentConfig::default()
+    };
+    config.ensure_layout(temp.path()).expect("layout");
+    let store = RunStore::new(config.store_path(temp.path())).expect("store");
+    let memory = MemoryManager::new(config.memory_root(temp.path()));
+    let supervisor = SupervisorRuntime::new(temp.path(), config.clone(), store.clone(), memory);
+    let queue = ReviewQueue::with_cleanup(store.clone(), WorkspaceManager::new(temp.path()), true);
+    let provider = FakeProvider::with_decisions(vec![
+        AssistantDecision {
+            rationale: "Need to create the file".to_string(),
+            action: DecisionAction::ToolCall {
+                tool: "apply_patch".to_string(),
+                arguments: json!({
+                    "path": "examples/demo/hello.html",
+                    "content": "<!doctype html>\n<title>Hello</title>\n",
+                    "summary": "Create demo page"
+                }),
+            },
+        },
+        AssistantDecision {
+            rationale: "Work is complete".to_string(),
+            action: DecisionAction::Final {
+                summary: "Created examples/demo/hello.html".to_string(),
+                changed_files: vec!["examples/demo/hello.html".to_string()],
+                next_steps: vec![],
+            },
+        },
+    ]);
+    let tools = ToolRegistry::new(temp.path(), config.clone());
+    let snapshot = agent_cli::extensibility::load_snapshot(temp.path()).expect("snapshot");
+    let context =
+        agent_cli::runtime::build_prompt_context(temp.path(), &config, &snapshot, &tools, true)
+            .expect("context");
+
+    let output = supervisor
+        .execute(
+            "Create examples/demo/hello.html",
+            &provider,
+            &context,
+            &mut RecordingProgress::default(),
+        )
+        .expect("execute");
+    let review_item_id = output.workers[0].review_item.review_item_id.clone();
+    queue.approve(&review_item_id).expect("approve");
+
+    let integration_workspace = output
+        .group
+        .integration_workspace
+        .clone()
+        .expect("integration workspace");
+    assert!(!std::path::Path::new(&integration_workspace).exists());
 }

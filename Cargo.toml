@@ -3,6 +3,10 @@ name = "agent_cli"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+name = "agent"
+path = "src/bin/agent.rs"
+
 [dependencies]
 anyhow = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
@@ -16,6 +20,7 @@ similar = "2.6"
 thiserror = "1.0"
 uuid = { version = "1.8", features = ["v4", "serde"] }
 walkdir = "2.5"
+ignore = "0.4"
 
 [dev-dependencies]
 tempfile = "3.10"

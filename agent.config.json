@@ -2,6 +2,13 @@
   "model": "gpt-5.4",
   "reasoning_effort": "medium",
   "approval_mode": "prompt",
+  "execution_strategy": "single_worker",
+  "enable_multi_worker_review": false,
+  "degraded_mutation_mode": false,
+  "extension_runtime_enabled": true,
+  "secret_redaction_mode": "strict",
+  "workspace_cleanup_on_exit": true,
+  "log_format": "console",
   "allowed_command_prefixes": [
     "cargo check",
     "cargo test",
@@ -20,5 +27,11 @@
   "run_store_path": ".agent/store/runs.sqlite",
   "short_term_memory_dir": ".agent/runs",
   "max_turns": 8,
-  "command_output_limit": 12000
+  "command_output_limit": 12000,
+  "http_timeout_seconds": 60,
+  "http_connect_timeout_seconds": 10,
+  "http_max_retries": 3,
+  "max_file_bytes": 262144,
+  "max_search_file_bytes": 262144,
+  "max_repo_snapshot_entries": 250
 }

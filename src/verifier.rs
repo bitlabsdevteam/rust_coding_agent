@@ -17,6 +17,9 @@ pub fn verify(
 
     let edit_expected = task_requires_edit(task);
     let changed = !changed_files.is_empty();
+    let changed_files_unique = changed_files
+        .iter()
+        .collect::<std::collections::BTreeSet<_>>();
     let files_check = VerificationCheck {
         name: "expected_changes_present".to_string(),
         passed: !edit_expected || changed,
@@ -33,29 +36,92 @@ pub fn verify(
     }
     checks.push(files_check);
 
+    let patch_paths = patches
+        .iter()
+        .map(|patch| patch.path.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    let patch_coverage_passed = changed_files_unique
+        .iter()
+        .all(|path| patch_paths.contains(path.as_str()));
+    if !patch_coverage_passed {
+        issues.push("patch artifacts are missing for one or more changed files".to_string());
+    }
+    checks.push(VerificationCheck {
+        name: "patch_artifacts_cover_changed_files".to_string(),
+        passed: patch_coverage_passed,
+        details: format!(
+            "changed_files={} patch_artifacts={}",
+            changed_files.join(", "),
+            patches
+                .iter()
+                .map(|patch| patch.path.clone())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    });
+
+    for path in changed_files {
+        let exists = tools.path_exists_in_workspace(path)?;
+        let intentionally_deleted = patches
+            .iter()
+            .find(|patch| patch.path == *path)
+            .is_some_and(|patch| patch.post_hash.is_none());
+        let passed = exists || intentionally_deleted;
+        if !passed {
+            issues.push(format!("changed file is missing: {path}"));
+        }
+        checks.push(VerificationCheck {
+            name: format!("changed_file_exists:{path}"),
+            passed,
+            details: if exists {
+                "file exists".to_string()
+            } else {
+                "file is missing".to_string()
+            },
+        });
+    }
+
     if let Some(build_command) = &config.build_command {
         let outcome = tools.run_shell_command(build_command)?;
-        let passed = outcome.approved && outcome.output.contains("exit_code=0");
+        let passed = outcome.approved && outcome.exit_code == Some(0);
         if !passed {
-            issues.push(format!("build command failed: {build_command}"));
+            if !outcome.approved {
+                issues.push(format!(
+                    "build command denied by approval policy: {build_command}"
+                ));
+            } else {
+                issues.push(format!(
+                    "build command failed with exit code {:?}: {build_command}",
+                    outcome.exit_code
+                ));
+            }
         }
         checks.push(VerificationCheck {
             name: "build_command".to_string(),
             passed,
-            details: outcome.output,
+            details: outcome.combined_output,
         });
     }
 
     if let Some(test_command) = &config.test_command {
         let outcome = tools.run_shell_command(test_command)?;
-        let passed = outcome.approved && outcome.output.contains("exit_code=0");
+        let passed = outcome.approved && outcome.exit_code == Some(0);
         if !passed {
-            issues.push(format!("test command failed: {test_command}"));
+            if !outcome.approved {
+                issues.push(format!(
+                    "test command denied by approval policy: {test_command}"
+                ));
+            } else {
+                issues.push(format!(
+                    "test command failed with exit code {:?}: {test_command}",
+                    outcome.exit_code
+                ));
+            }
         }
         checks.push(VerificationCheck {
             name: "test_command".to_string(),
             passed,
-            details: outcome.output,
+            details: outcome.combined_output,
         });
     }
 

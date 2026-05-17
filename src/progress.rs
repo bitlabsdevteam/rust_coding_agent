@@ -1,5 +1,6 @@
 use std::io::{self, Write};
 
+use crate::config::LogFormat;
 use crate::domain::{ExecutionPlan, SessionMode};
 
 pub trait ProgressReporter {
@@ -14,12 +15,13 @@ pub trait ProgressReporter {
     fn completed(&mut self, _summary: &str) {}
 }
 
-#[derive(Default)]
-pub struct ConsoleProgress;
+pub struct ConsoleProgress {
+    format: LogFormat,
+}
 
 impl ConsoleProgress {
-    pub fn new() -> Self {
-        Self
+    pub fn new(format: LogFormat) -> Self {
+        Self { format }
     }
 
     fn compact(input: &str, max_len: usize) -> String {
@@ -31,54 +33,77 @@ impl ConsoleProgress {
         }
     }
 
-    fn line(message: &str) {
+    fn line(&self, event: &str, message: &str) {
         let mut stdout = io::stdout().lock();
-        let _ = writeln!(stdout, "{message}");
+        match self.format {
+            LogFormat::Console => {
+                let _ = writeln!(stdout, "{message}");
+            }
+            LogFormat::Json => {
+                let payload = serde_json::json!({
+                    "event": event,
+                    "message": message,
+                });
+                let _ = writeln!(stdout, "{payload}");
+            }
+        }
     }
 }
 
 impl ProgressReporter for ConsoleProgress {
     fn session_started(&mut self, mode: &SessionMode, task: &str) {
-        Self::line(&format!("[agent] mode={:?} task={}", mode, task));
+        self.line(
+            "session_started",
+            &format!("[agent] mode={:?} task={}", mode, task),
+        );
     }
 
     fn planning(&mut self) {
-        Self::line("[agent] thinking: building plan");
+        self.line("planning", "[agent] thinking: building plan");
     }
 
     fn plan_ready(&mut self, plan: &ExecutionPlan) {
-        Self::line(&format!(
-            "[agent] plan ready: {} step(s) - {}",
-            plan.steps.len(),
-            plan.summary
-        ));
+        self.line(
+            "plan_ready",
+            &format!(
+                "[agent] plan ready: {} step(s) - {}",
+                plan.steps.len(),
+                plan.summary
+            ),
+        );
     }
 
     fn thinking(&mut self, turn: usize) {
-        Self::line(&format!(
-            "[agent] thinking: deciding next action (turn {})",
-            turn
-        ));
+        self.line(
+            "thinking",
+            &format!("[agent] thinking: deciding next action (turn {})", turn),
+        );
     }
 
     fn tool_call(&mut self, tool: &str, arguments_json: &str) {
-        Self::line(&format!(
-            "[agent] calling tool: {} {}",
-            tool,
-            Self::compact(arguments_json, 140)
-        ));
+        self.line(
+            "tool_call",
+            &format!(
+                "[agent] calling tool: {} {}",
+                tool,
+                Self::compact(arguments_json, 140)
+            ),
+        );
     }
 
     fn tool_result(&mut self, tool: &str, summary: &str) {
-        Self::line(&format!(
-            "[agent] tool finished: {} -> {}",
-            tool,
-            Self::compact(summary, 140)
-        ));
+        self.line(
+            "tool_result",
+            &format!(
+                "[agent] tool finished: {} -> {}",
+                tool,
+                Self::compact(summary, 140)
+            ),
+        );
     }
 
     fn verifying(&mut self) {
-        Self::line("[agent] working: running verification");
+        self.line("verifying", "[agent] working: running verification");
     }
 
     fn repair_loop(&mut self, issues: &[String]) {
@@ -87,14 +112,14 @@ impl ProgressReporter for ConsoleProgress {
         } else {
             issues.join(" | ")
         };
-        Self::line(&format!(
-            "[agent] working: repair loop triggered - {}",
-            details
-        ));
+        self.line(
+            "repair_loop",
+            &format!("[agent] working: repair loop triggered - {}", details),
+        );
     }
 
     fn completed(&mut self, summary: &str) {
-        Self::line(&format!("[agent] completed: {}", summary));
+        self.line("completed", &format!("[agent] completed: {}", summary));
     }
 }
 

@@ -5,6 +5,14 @@ use std::process::Command;
 use anyhow::{Context, Result};
 
 use crate::domain::ExecutionEnvironment;
+use crate::tools::hash_file_if_exists;
+
+#[derive(Debug, Clone)]
+pub struct MergePreflight {
+    pub base_revision: Option<String>,
+    pub integration_revision: Option<String>,
+    pub stale: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct WorkspaceManager {
@@ -101,6 +109,79 @@ impl WorkspaceManager {
         Ok(())
     }
 
+    pub fn materialize_conflict(
+        &self,
+        group_run_id: &str,
+        review_item_id: &str,
+        changed_files: &[String],
+        preflight: &MergePreflight,
+    ) -> Result<PathBuf> {
+        let path = self
+            .root
+            .join(group_run_id)
+            .join("conflicts")
+            .join(format!("{review_item_id}.md"));
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(
+            &path,
+            format!(
+                "# Merge Conflict Materialization\n\nreview_item_id: {review_item_id}\nbase_revision: {}\nintegration_revision: {}\nchanged_files:\n{}\n",
+                preflight
+                    .base_revision
+                    .clone()
+                    .unwrap_or_else(|| "(unknown)".to_string()),
+                preflight
+                    .integration_revision
+                    .clone()
+                    .unwrap_or_else(|| "(unknown)".to_string()),
+                changed_files
+                    .iter()
+                    .map(|path| format!("- {path}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+        )?;
+        Ok(path)
+    }
+
+    pub fn merge_preflight(
+        &self,
+        changed_files: &[String],
+        target_workspace: &Path,
+    ) -> Result<MergePreflight> {
+        let mut base_hashes = Vec::new();
+        let mut integration_hashes = Vec::new();
+        let mut stale = false;
+        for relative in changed_files {
+            let base = self.workspace_root.join(relative);
+            let integration = target_workspace.join(relative);
+            let base_hash = hash_file_if_exists(&base)?;
+            let integration_hash = hash_file_if_exists(&integration)?;
+            if base_hash != integration_hash {
+                stale = true;
+            }
+            base_hashes.push(format!(
+                "{}={}",
+                relative,
+                base_hash.clone().unwrap_or_else(|| "(missing)".to_string())
+            ));
+            integration_hashes.push(format!(
+                "{}={}",
+                relative,
+                integration_hash
+                    .clone()
+                    .unwrap_or_else(|| "(missing)".to_string())
+            ));
+        }
+        Ok(MergePreflight {
+            base_revision: Some(base_hashes.join(";")),
+            integration_revision: Some(integration_hashes.join(";")),
+            stale,
+        })
+    }
+
     fn git_available(&self) -> bool {
         Command::new("git")
             .arg("rev-parse")
@@ -171,6 +252,15 @@ impl WorkspaceManager {
                     format!("failed to copy {} to {}", path.display(), target.display())
                 })?;
             }
+        }
+        Ok(())
+    }
+
+    pub fn cleanup_group_workspace(&self, group_run_id: &str) -> Result<()> {
+        let path = self.root.join(group_run_id);
+        if path.exists() {
+            fs::remove_dir_all(&path)
+                .with_context(|| format!("failed to clean {}", path.display()))?;
         }
         Ok(())
     }
